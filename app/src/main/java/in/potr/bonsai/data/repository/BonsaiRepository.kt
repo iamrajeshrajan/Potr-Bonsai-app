@@ -7,6 +7,7 @@ import `in`.potr.bonsai.BuildConfig
 import `in`.potr.bonsai.cloud.AuthTokenResult
 import `in`.potr.bonsai.cloud.GoogleAuthTokenProvider
 import `in`.potr.bonsai.cloud.GoogleWorkspaceService
+import `in`.potr.bonsai.cloud.OAuthScopeGroup
 import `in`.potr.bonsai.cloud.WooCommercePublisher
 import `in`.potr.bonsai.cloud.YouTubeUploader
 import `in`.potr.bonsai.data.local.BonsaiDao
@@ -401,7 +402,7 @@ class BonsaiRepository(
      * and writes/patches `potr_bonsai_backup.json` in `Bonsai Catalogue/`.
      */
     suspend fun performDriveBackupAndPhotoSync(allowInteractive: Boolean = false): CloudSyncOutcome = withContext(Dispatchers.IO) {
-        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs)) {
+        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs, OAuthScopeGroup.DRIVE_SHEETS)) {
             is AuthTokenResult.NotSignedIn -> return@withContext CloudSyncOutcome.NotSignedIn
             is AuthTokenResult.Error -> {
                 prefs.lastBackupError = auth.message
@@ -480,7 +481,7 @@ class BonsaiRepository(
      * and re-downloads specimen photos from Drive if missing on this device.
      */
     suspend fun restoreFromGoogleDrive(): CloudSyncOutcome = withContext(Dispatchers.IO) {
-        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs)) {
+        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs, OAuthScopeGroup.DRIVE_SHEETS)) {
             is AuthTokenResult.NotSignedIn -> return@withContext CloudSyncOutcome.NotSignedIn
             is AuthTokenResult.Error -> return@withContext CloudSyncOutcome.Error(auth.message, auth.isConfigError)
             is AuthTokenResult.Success -> {
@@ -550,8 +551,10 @@ class BonsaiRepository(
             return@withContext CloudSyncOutcome.Success("No pending videos to upload")
         }
 
-        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs)) {
-            is AuthTokenResult.NotSignedIn -> return@withContext CloudSyncOutcome.NotSignedIn
+        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs, OAuthScopeGroup.YOUTUBE)) {
+            is AuthTokenResult.NotSignedIn -> return@withContext CloudSyncOutcome.Error(
+                "Tap Connect YouTube in Cloud Settings to authorize YouTube video uploads."
+            )
             is AuthTokenResult.Error -> return@withContext CloudSyncOutcome.Error(auth.message, auth.isConfigError)
             is AuthTokenResult.Success -> {
                 var uploadedCount = 0
@@ -666,7 +669,7 @@ class BonsaiRepository(
      * Exports the current catalog to the Master Google Sheet.
      */
     suspend fun exportToGoogleSheet(): CloudSyncOutcome = withContext(Dispatchers.IO) {
-        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs)) {
+        when (val auth = GoogleAuthTokenProvider.fetchAccessToken(prefs, OAuthScopeGroup.DRIVE_SHEETS)) {
             is AuthTokenResult.NotSignedIn -> return@withContext CloudSyncOutcome.NotSignedIn
             is AuthTokenResult.Error -> return@withContext CloudSyncOutcome.Error(auth.message, auth.isConfigError)
             is AuthTokenResult.Success -> {

@@ -87,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import `in`.potr.bonsai.cloud.AuthTokenResult
 import `in`.potr.bonsai.cloud.GoogleAuthTokenProvider
+import `in`.potr.bonsai.cloud.OAuthScopeGroup
 import `in`.potr.bonsai.data.model.ScheduledActionEntity
 import `in`.potr.bonsai.data.model.SpecimenEntity
 import `in`.potr.bonsai.ui.AlertFilter
@@ -554,11 +555,13 @@ class MainActivity : ComponentActivity() {
                         cloud = state.cloud,
                         pendingVideoCount = state.pendingVideoUploads,
                         appSha1 = installedSha1,
-                        onSignInGoogle = { startGoogleSignIn() },
+                        onSignInGoogle = { startGoogleSignIn(OAuthScopeGroup.DRIVE_SHEETS) },
                         onSignOutGoogle = { signOutGoogle() },
                         onBackupNow = { viewModel.backupNowToDrive() },
                         onRestoreFromDrive = { viewModel.restoreFromDrive() },
                         onExportSheet = { viewModel.exportToGoogleSheet() },
+                        onConnectYouTube = { startGoogleSignIn(OAuthScopeGroup.YOUTUBE) },
+                        onDisconnectYouTube = { disconnectYouTube() },
                         onUploadPendingVideos = { viewModel.uploadPendingVideosToYouTube() },
                         onSetYouTubePrivacy = { viewModel.setYouTubePrivacy(it) },
                         onSaveWooConfig = { url, ck, cs, user, pass ->
@@ -653,10 +656,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startGoogleSignIn() {
+    private fun startGoogleSignIn(scopeGroup: OAuthScopeGroup = OAuthScopeGroup.DRIVE_SHEETS) {
         try {
             viewModel.onGoogleSignInStarted()
-            val browserIntent = GoogleAuthTokenProvider.buildBrowserSignInIntent(appInstance.repository.prefs)
+            val browserIntent = GoogleAuthTokenProvider.buildBrowserSignInIntent(
+                prefs = appInstance.repository.prefs,
+                scopeGroup = scopeGroup
+            )
             awaitingBrowserOAuth = true
             startActivity(browserIntent)
         } catch (e: Exception) {
@@ -676,7 +682,12 @@ class MainActivity : ComponentActivity() {
         viewModel.onGoogleSignInStarted()
         lifecycleScope.launch {
             when (val result = GoogleAuthTokenProvider.handleOAuthRedirect(uri, appInstance.repository.prefs)) {
-                is AuthTokenResult.Success -> viewModel.onGoogleSignedIn(result.email)
+                is AuthTokenResult.Success -> {
+                    when (result.scopeGroup) {
+                        OAuthScopeGroup.DRIVE_SHEETS -> viewModel.onGoogleSignedIn(result.email)
+                        OAuthScopeGroup.YOUTUBE -> viewModel.onYouTubeConnected()
+                    }
+                }
                 is AuthTokenResult.NotSignedIn -> viewModel.onGoogleBrowserSignInDismissed()
                 is AuthTokenResult.Error -> viewModel.onGoogleAuthFailed(result.message, result.isConfigError)
             }
@@ -685,8 +696,15 @@ class MainActivity : ComponentActivity() {
 
     private fun signOutGoogle() {
         lifecycleScope.launch {
-            GoogleAuthTokenProvider.revokeTokens(appInstance.repository.prefs)
+            GoogleAuthTokenProvider.revokeTokens(appInstance.repository.prefs, OAuthScopeGroup.DRIVE_SHEETS)
             viewModel.onGoogleSignedOut()
+        }
+    }
+
+    private fun disconnectYouTube() {
+        lifecycleScope.launch {
+            GoogleAuthTokenProvider.revokeTokens(appInstance.repository.prefs, OAuthScopeGroup.YOUTUBE)
+            viewModel.onYouTubeDisconnected()
         }
     }
 

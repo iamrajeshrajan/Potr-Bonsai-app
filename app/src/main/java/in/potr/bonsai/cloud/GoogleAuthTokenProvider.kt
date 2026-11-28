@@ -17,8 +17,23 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 
+/**
+ * Google's OAuth 2.0 policy forbids requesting `drive.file` and `youtube.upload` in the same
+ * authorization request ("This request contains scopes that cannot be requested together").
+ * We keep two independent PKCE OAuth flows and encrypted token buckets using the same Android client.
+ */
+enum class OAuthScopeGroup {
+    DRIVE_SHEETS,
+    YOUTUBE
+}
+
 sealed interface AuthTokenResult {
-    data class Success(val token: String, val email: String) : AuthTokenResult
+    data class Success(
+        val token: String,
+        val email: String,
+        val scopeGroup: OAuthScopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+    ) : AuthTokenResult
+
     data object NotSignedIn : AuthTokenResult
     data class Error(val message: String, val isConfigError: Boolean = false) : AuthTokenResult
 }
@@ -26,10 +41,8 @@ sealed interface AuthTokenResult {
 /**
  * Standard RFC 7636 OAuth 2.0 Authorization Code + PKCE provider using the device's system browser.
  *
- * Bypasses Google Play Services AuthorizationClient IPC (which can fail with opaque
- * `[8] Unknown error [status=UNKNOWN]` on sideloaded APKs and OEM ROMs), stores access + refresh
- * tokens encrypted in Android Keystore via [SecurePrefs], and refreshes tokens silently for
- * background Drive auto-backups, Sheets exports, and YouTube uploads.
+ * Stores separate encrypted access + refresh tokens in Android Keystore via [SecurePrefs] for
+ * Google Drive/Sheets and YouTube uploads, and silently refreshes them in foreground and WorkManager.
  */
 object GoogleAuthTokenProvider {
 
@@ -52,12 +65,13 @@ object GoogleAuthTokenProvider {
     private const val REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
     private const val USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v3/userinfo"
 
-    private val ALL_SCOPES = listOf(
+    private val DRIVE_SHEETS_SCOPES = listOf(
         SCOPE_DRIVE_FILE,
         SCOPE_SHEETS,
-        SCOPE_YOUTUBE_UPLOAD,
         SCOPE_USERINFO_EMAIL
     ).joinToString(" ")
+
+    private val YOUTUBE_SCOPES = SCOPE_YOUTUBE_UPLOAD
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -65,22 +79,31 @@ object GoogleAuthTokenProvider {
         .build()
 
     /**
-     * Generates a fresh PKCE verifier/challenge + CSRF state, persists them encrypted in [prefs],
-     * and returns a browser [Intent] to launch Google's OAuth 2.0 consent screen.
+     * Generates a fresh PKCE verifier/challenge + CSRF state for [scopeGroup], persists them
+     * encrypted in [prefs], and returns a browser [Intent] for Google's OAuth 2.0 consent screen.
      */
-    fun buildBrowserSignInIntent(prefs: SecurePrefs): Intent {
+    fun buildBrowserSignInIntent(
+        prefs: SecurePrefs,
+        scopeGroup: OAuthScopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+    ): Intent {
         val verifier = randomBase64Url(48)
         val state = randomBase64Url(24)
         val challenge = sha256Base64Url(verifier)
 
         prefs.pendingOAuthVerifier = verifier
         prefs.pendingOAuthState = state
+        prefs.pendingOAuthScopeGroup = scopeGroup.name
+
+        val scopes = when (scopeGroup) {
+            OAuthScopeGroup.DRIVE_SHEETS -> DRIVE_SHEETS_SCOPES
+            OAuthScopeGroup.YOUTUBE -> YOUTUBE_SCOPES
+        }
 
         val authUri = Uri.parse(AUTH_ENDPOINT).buildUpon()
             .appendQueryParameter("client_id", ANDROID_CLIENT_ID)
             .appendQueryParameter("redirect_uri", REDIRECT_URI)
             .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("scope", ALL_SCOPES)
+            .appendQueryParameter("scope", scopes)
             .appendQueryParameter("code_challenge", challenge)
             .appendQueryParameter("code_challenge_method", "S256")
             .appendQueryParameter("state", state)
@@ -101,17 +124,21 @@ object GoogleAuthTokenProvider {
 
     /**
      * Completes the PKCE OAuth 2.0 callback from Chrome: verifies CSRF state, exchanges the
-     * authorization code for access + refresh tokens, fetches the Google account email, and
-     * stores everything encrypted in [prefs].
+     * authorization code for access + refresh tokens, and stores them in the matching token bucket.
      */
     suspend fun handleOAuthRedirect(
         uri: Uri,
         prefs: SecurePrefs
     ): AuthTokenResult = withContext(Dispatchers.IO) {
+        val scopeGroup = runCatching {
+            OAuthScopeGroup.valueOf(prefs.pendingOAuthScopeGroup)
+        }.getOrDefault(OAuthScopeGroup.DRIVE_SHEETS)
+
         val oauthError = uri.getQueryParameter("error")
         if (!oauthError.isNullOrBlank()) {
             prefs.pendingOAuthVerifier = ""
             prefs.pendingOAuthState = ""
+            prefs.pendingOAuthScopeGroup = ""
             val desc = uri.getQueryParameter("error_description").orEmpty()
             val detail = if (desc.isNotBlank()) "$oauthError ($desc)" else oauthError
             return@withContext AuthTokenResult.Error(
@@ -132,6 +159,7 @@ object GoogleAuthTokenProvider {
         // Clear one-time PKCE state immediately
         prefs.pendingOAuthVerifier = ""
         prefs.pendingOAuthState = ""
+        prefs.pendingOAuthScopeGroup = ""
 
         if (code.isNullOrBlank()) {
             return@withContext AuthTokenResult.Error(
@@ -177,20 +205,40 @@ object GoogleAuthTokenProvider {
                     return@withContext AuthTokenResult.Error("Google returned an empty access token.")
                 }
                 val expiresInSec = json.optLong("expires_in", 3600L).coerceAtLeast(120L)
+                val expiresAtMs = System.currentTimeMillis() + (expiresInSec - 60L) * 1000L
                 val refreshToken = json.optString("refresh_token")
 
-                prefs.googleAccessToken = accessToken
-                prefs.googleTokenExpiresAtMs = System.currentTimeMillis() + (expiresInSec - 60L) * 1000L
-                if (refreshToken.isNotBlank()) {
-                    prefs.googleRefreshToken = refreshToken
+                when (scopeGroup) {
+                    OAuthScopeGroup.DRIVE_SHEETS -> {
+                        prefs.googleAccessToken = accessToken
+                        prefs.googleTokenExpiresAtMs = expiresAtMs
+                        if (refreshToken.isNotBlank()) {
+                            prefs.googleRefreshToken = refreshToken
+                        }
+                        val email = fetchUserEmail(accessToken)
+                            ?: prefs.googleEmail?.takeIf { it.isNotBlank() }
+                            ?: "Google Account"
+                        prefs.googleEmail = email
+                        AuthTokenResult.Success(
+                            token = accessToken,
+                            email = email,
+                            scopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+                        )
+                    }
+                    OAuthScopeGroup.YOUTUBE -> {
+                        prefs.youtubeAccessToken = accessToken
+                        prefs.youtubeTokenExpiresAtMs = expiresAtMs
+                        if (refreshToken.isNotBlank()) {
+                            prefs.youtubeRefreshToken = refreshToken
+                        }
+                        val email = prefs.googleEmail?.takeIf { it.isNotBlank() } ?: "YouTube Channel"
+                        AuthTokenResult.Success(
+                            token = accessToken,
+                            email = email,
+                            scopeGroup = OAuthScopeGroup.YOUTUBE
+                        )
+                    }
                 }
-
-                val email = fetchUserEmail(accessToken)
-                    ?: prefs.googleEmail?.takeIf { it.isNotBlank() }
-                    ?: "Google Account"
-                prefs.googleEmail = email
-
-                AuthTokenResult.Success(token = accessToken, email = email)
             }
         } catch (e: Exception) {
             AuthTokenResult.Error("Network error during Google Sign-In: ${e.message}")
@@ -198,22 +246,39 @@ object GoogleAuthTokenProvider {
     }
 
     /**
-     * Returns a valid OAuth 2.0 Bearer access token from encrypted [prefs], silently refreshing
-     * it with the stored refresh token whenever expired (works both in foreground and WorkManager).
+     * Returns a valid OAuth 2.0 Bearer access token for [scopeGroup] from encrypted [prefs],
+     * silently refreshing with the stored refresh token whenever expired.
      */
-    suspend fun fetchAccessToken(prefs: SecurePrefs): AuthTokenResult = withContext(Dispatchers.IO) {
+    suspend fun fetchAccessToken(
+        prefs: SecurePrefs,
+        scopeGroup: OAuthScopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+    ): AuthTokenResult = withContext(Dispatchers.IO) {
         val email = prefs.googleEmail?.takeIf { it.isNotBlank() }
-        val cachedToken = prefs.googleAccessToken
-        val expiresAt = prefs.googleTokenExpiresAtMs
+        val cachedToken = when (scopeGroup) {
+            OAuthScopeGroup.DRIVE_SHEETS -> prefs.googleAccessToken
+            OAuthScopeGroup.YOUTUBE -> prefs.youtubeAccessToken
+        }
+        val expiresAt = when (scopeGroup) {
+            OAuthScopeGroup.DRIVE_SHEETS -> prefs.googleTokenExpiresAtMs
+            OAuthScopeGroup.YOUTUBE -> prefs.youtubeTokenExpiresAtMs
+        }
 
         if (cachedToken.isNotBlank() && System.currentTimeMillis() < expiresAt) {
+            val resolvedEmail = when (scopeGroup) {
+                OAuthScopeGroup.DRIVE_SHEETS -> email ?: fetchUserEmail(cachedToken) ?: "Google Account"
+                OAuthScopeGroup.YOUTUBE -> email ?: "YouTube Channel"
+            }
             return@withContext AuthTokenResult.Success(
                 token = cachedToken,
-                email = email ?: fetchUserEmail(cachedToken) ?: "Google Account"
+                email = resolvedEmail,
+                scopeGroup = scopeGroup
             )
         }
 
-        val refreshToken = prefs.googleRefreshToken
+        val refreshToken = when (scopeGroup) {
+            OAuthScopeGroup.DRIVE_SHEETS -> prefs.googleRefreshToken
+            OAuthScopeGroup.YOUTUBE -> prefs.youtubeRefreshToken
+        }
         if (refreshToken.isBlank()) {
             return@withContext AuthTokenResult.NotSignedIn
         }
@@ -236,7 +301,10 @@ object GoogleAuthTokenProvider {
                 if (!resp.isSuccessful || json == null) {
                     val err = json?.optString("error").orEmpty()
                     if (err == "invalid_grant") {
-                        prefs.clearGoogleSession()
+                        when (scopeGroup) {
+                            OAuthScopeGroup.DRIVE_SHEETS -> prefs.clearGoogleSession()
+                            OAuthScopeGroup.YOUTUBE -> prefs.clearYouTubeSession()
+                        }
                         return@withContext AuthTokenResult.NotSignedIn
                     }
                     val desc = json?.optString("error_description").orEmpty()
@@ -250,17 +318,37 @@ object GoogleAuthTokenProvider {
                     return@withContext AuthTokenResult.Error("Google returned an empty refreshed token.")
                 }
                 val expiresInSec = json.optLong("expires_in", 3600L).coerceAtLeast(120L)
+                val newExpiresAt = System.currentTimeMillis() + (expiresInSec - 60L) * 1000L
                 val rotatedRefresh = json.optString("refresh_token")
 
-                prefs.googleAccessToken = newAccess
-                prefs.googleTokenExpiresAtMs = System.currentTimeMillis() + (expiresInSec - 60L) * 1000L
-                if (rotatedRefresh.isNotBlank()) {
-                    prefs.googleRefreshToken = rotatedRefresh
+                when (scopeGroup) {
+                    OAuthScopeGroup.DRIVE_SHEETS -> {
+                        prefs.googleAccessToken = newAccess
+                        prefs.googleTokenExpiresAtMs = newExpiresAt
+                        if (rotatedRefresh.isNotBlank()) {
+                            prefs.googleRefreshToken = rotatedRefresh
+                        }
+                        val resolvedEmail = email ?: fetchUserEmail(newAccess) ?: "Google Account"
+                        prefs.googleEmail = resolvedEmail
+                        AuthTokenResult.Success(
+                            token = newAccess,
+                            email = resolvedEmail,
+                            scopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+                        )
+                    }
+                    OAuthScopeGroup.YOUTUBE -> {
+                        prefs.youtubeAccessToken = newAccess
+                        prefs.youtubeTokenExpiresAtMs = newExpiresAt
+                        if (rotatedRefresh.isNotBlank()) {
+                            prefs.youtubeRefreshToken = rotatedRefresh
+                        }
+                        AuthTokenResult.Success(
+                            token = newAccess,
+                            email = email ?: "YouTube Channel",
+                            scopeGroup = OAuthScopeGroup.YOUTUBE
+                        )
+                    }
                 }
-
-                val resolvedEmail = email ?: fetchUserEmail(newAccess) ?: "Google Account"
-                prefs.googleEmail = resolvedEmail
-                AuthTokenResult.Success(token = newAccess, email = resolvedEmail)
             }
         } catch (e: Exception) {
             AuthTokenResult.Error("Unable to refresh Google token: ${e.message}")
@@ -268,10 +356,16 @@ object GoogleAuthTokenProvider {
     }
 
     /**
-     * Best-effort revocation of stored OAuth token on Sign Out.
+     * Best-effort revocation of stored OAuth token for [scopeGroup] on Sign Out / Disconnect.
      */
-    suspend fun revokeTokens(prefs: SecurePrefs) = withContext(Dispatchers.IO) {
-        val tokenToRevoke = prefs.googleRefreshToken.ifBlank { prefs.googleAccessToken }
+    suspend fun revokeTokens(
+        prefs: SecurePrefs,
+        scopeGroup: OAuthScopeGroup = OAuthScopeGroup.DRIVE_SHEETS
+    ) = withContext(Dispatchers.IO) {
+        val tokenToRevoke = when (scopeGroup) {
+            OAuthScopeGroup.DRIVE_SHEETS -> prefs.googleRefreshToken.ifBlank { prefs.googleAccessToken }
+            OAuthScopeGroup.YOUTUBE -> prefs.youtubeRefreshToken.ifBlank { prefs.youtubeAccessToken }
+        }
         if (tokenToRevoke.isBlank()) return@withContext
         runCatching {
             val form = FormBody.Builder()

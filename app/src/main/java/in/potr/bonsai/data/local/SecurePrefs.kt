@@ -42,6 +42,25 @@ class SecurePrefs(context: Context) {
         get() = getEncrypted(KEY_OAUTH_STATE)
         set(value) = putEncrypted(KEY_OAUTH_STATE, value)
 
+    var pendingOAuthScopeGroup: String
+        get() = prefs.getString(KEY_OAUTH_SCOPE_GROUP, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_OAUTH_SCOPE_GROUP, value).apply()
+
+    var youtubeAccessToken: String
+        get() = getEncrypted(KEY_YT_ACCESS_TOKEN)
+        set(value) = putEncrypted(KEY_YT_ACCESS_TOKEN, value)
+
+    var youtubeRefreshToken: String
+        get() = getEncrypted(KEY_YT_REFRESH_TOKEN)
+        set(value) = putEncrypted(KEY_YT_REFRESH_TOKEN, value)
+
+    var youtubeTokenExpiresAtMs: Long
+        get() = prefs.getLong(KEY_YT_TOKEN_EXPIRES_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_YT_TOKEN_EXPIRES_AT, value).apply()
+
+    val isYouTubeConnected: Boolean
+        get() = youtubeRefreshToken.isNotBlank() || youtubeAccessToken.isNotBlank()
+
     var driveFolderId: String?
         get() = prefs.getString(KEY_DRIVE_FOLDER_ID, null)
         set(value) = prefs.edit().putString(KEY_DRIVE_FOLDER_ID, value).apply()
@@ -104,10 +123,19 @@ class SecurePrefs(context: Context) {
             .remove(KEY_GOOGLE_TOKEN_EXPIRES_AT)
             .remove(KEY_OAUTH_VERIFIER)
             .remove(KEY_OAUTH_STATE)
+            .remove(KEY_OAUTH_SCOPE_GROUP)
             .remove(KEY_DRIVE_FOLDER_ID)
             .remove(KEY_DRIVE_PHOTOS_FOLDER_ID)
             .remove(KEY_DRIVE_BACKUP_FILE_ID)
             .remove(KEY_LAST_BACKUP_ERROR)
+            .apply()
+    }
+
+    fun clearYouTubeSession() {
+        prefs.edit()
+            .remove(KEY_YT_ACCESS_TOKEN)
+            .remove(KEY_YT_REFRESH_TOKEN)
+            .remove(KEY_YT_TOKEN_EXPIRES_AT)
             .apply()
     }
 
@@ -174,6 +202,10 @@ class SecurePrefs(context: Context) {
         private const val KEY_GOOGLE_TOKEN_EXPIRES_AT = "google_token_expires_at"
         private const val KEY_OAUTH_VERIFIER = "oauth_pkce_verifier_enc"
         private const val KEY_OAUTH_STATE = "oauth_pkce_state_enc"
+        private const val KEY_OAUTH_SCOPE_GROUP = "oauth_pkce_scope_group"
+        private const val KEY_YT_ACCESS_TOKEN = "yt_access_token_enc"
+        private const val KEY_YT_REFRESH_TOKEN = "yt_refresh_token_enc"
+        private const val KEY_YT_TOKEN_EXPIRES_AT = "yt_token_expires_at"
         private const val KEY_DRIVE_FOLDER_ID = "drive_folder_id"
         private const val KEY_DRIVE_PHOTOS_FOLDER_ID = "drive_photos_folder_id"
         private const val KEY_DRIVE_BACKUP_FILE_ID = "drive_backup_file_id"

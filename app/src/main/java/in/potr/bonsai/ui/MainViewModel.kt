@@ -43,6 +43,7 @@ data class CloudSettingsState(
     val masterSheetId: String? = null,
     val lastBackupEpochMs: Long = 0L,
     val lastBackupError: String? = null,
+    val isYouTubeConnected: Boolean = false,
     val youtubePrivacy: String = "unlisted",
     val wooStoreUrl: String = "https://potr.in",
     val wooWpUser: String = "",
@@ -206,6 +207,7 @@ class MainViewModel(
             masterSheetId = p.masterSheetId,
             lastBackupEpochMs = p.lastBackupEpochMs,
             lastBackupError = p.lastBackupError,
+            isYouTubeConnected = p.isYouTubeConnected,
             youtubePrivacy = p.youtubePrivacyStatus,
             wooStoreUrl = p.wooStoreUrl,
             wooWpUser = p.wooWpUser,
@@ -577,7 +579,38 @@ class MainViewModel(
             )
         }
         refreshCloudState()
-        emitMessage("Signed out of Google account")
+        emitMessage("Signed out of Google Drive & Sheets")
+    }
+
+    fun onYouTubeConnected() {
+        cloudState.update {
+            it.copy(
+                isSyncing = false,
+                isYouTubeConnected = true,
+                authStatusMessage = "YouTube channel connected ✓",
+                authErrorMessage = null,
+                showOAuthSetupHint = false
+            )
+        }
+        refreshCloudState()
+        emitMessage("YouTube channel connected ✓")
+        if (uiState.value.pendingVideoUploads > 0) {
+            uploadPendingVideosToYouTube()
+        }
+    }
+
+    fun onYouTubeDisconnected() {
+        repository.prefs.clearYouTubeSession()
+        cloudState.update {
+            it.copy(
+                isSyncing = false,
+                isYouTubeConnected = false,
+                authStatusMessage = "Disconnected YouTube channel",
+                authErrorMessage = null
+            )
+        }
+        refreshCloudState()
+        emitMessage("Disconnected YouTube channel")
     }
 
     fun backupNowToDrive() {
@@ -737,7 +770,7 @@ class MainViewModel(
                 emitMessage(outcome.message)
             }
             is CloudSyncOutcome.NotSignedIn -> {
-                val msg = "Tap Sign In above to connect your Google Drive & YouTube account."
+                val msg = "Tap Sign In above to connect Google Drive & Sheets."
                 cloudState.update { it.copy(authErrorMessage = msg, authStatusMessage = null) }
                 emitMessage(msg)
             }

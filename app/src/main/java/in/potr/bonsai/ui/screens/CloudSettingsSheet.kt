@@ -71,6 +71,8 @@ fun CloudSettingsDialog(
     onBackupNow: () -> Unit,
     onRestoreFromDrive: () -> Unit,
     onExportSheet: () -> Unit,
+    onConnectYouTube: () -> Unit,
+    onDisconnectYouTube: () -> Unit,
     onUploadPendingVideos: () -> Unit,
     onSetYouTubePrivacy: (String) -> Unit,
     onSaveWooConfig: (storeUrl: String, ck: String, cs: String, wpUser: String, wpPass: String) -> Unit,
@@ -386,6 +388,19 @@ fun CloudSettingsDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("YouTube Video Uploads", style = MaterialTheme.typography.titleSmall)
                                     Text(
+                                        text = if (cloud.isYouTubeConnected) {
+                                            "YouTube Channel: Connected ✓"
+                                        } else {
+                                            "YouTube Channel: Not Connected (separate Google permission)"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (cloud.isYouTubeConnected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                    Text(
                                         text = if (pendingVideoCount > 0) {
                                             "$pendingVideoCount video entry(s) queued or waiting retry"
                                         } else {
@@ -395,15 +410,43 @@ fun CloudSettingsDialog(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                if (!cloud.isYouTubeConnected) {
+                                    Button(
+                                        onClick = onConnectYouTube,
+                                        enabled = !cloud.isSyncing,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.testTag("connect_youtube_button")
+                                    ) {
+                                        Text("Connect")
+                                    }
+                                } else {
+                                    TextButton(
+                                        onClick = onDisconnectYouTube,
+                                        enabled = !cloud.isSyncing
+                                    ) {
+                                        Text("Disconnect")
+                                    }
+                                }
+                            }
+
+                            if (cloud.isYouTubeConnected) {
                                 OutlinedButton(
                                     onClick = onUploadPendingVideos,
                                     enabled = !cloud.isSyncing && pendingVideoCount > 0,
                                     shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.testTag("upload_youtube_queue_button")
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("upload_youtube_queue_button")
                                 ) {
                                     Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Upload")
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (pendingVideoCount > 0) {
+                                            "Upload $pendingVideoCount Pending Video(s)"
+                                        } else {
+                                            "Upload Pending Videos"
+                                        }
+                                    )
                                 }
                             }
 
